@@ -1,0 +1,22 @@
+# build output
+build/
+release/
+*.obj
+*.res
+*.pdb
+*.ilk
+
+# my test stuff
+test/
+
+# visual studio / rider / vscode
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+
+# misc
+*.log
+Thumbs.db
+desktop.ini

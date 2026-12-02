@@ -40,12 +40,13 @@
 #include <cstdio>
 #include <cwchar>
 #include <cstdarg>
+#include <exception>
 
 using namespace Gdiplus;
 
 // ============================================================================ constants
 static const wchar_t* APP_NAME = L"ScreenPad Controller";
-static const wchar_t* APP_VER = L"1.0.0";
+static const wchar_t* APP_VER = L"1.0.1";
 static const wchar_t* SVC_NAME = L"ScreenPadHelper";
 static const wchar_t* SVC_DISPLAY = L"ScreenPad Controller Helper";
 static const wchar_t* PIPE_NAME = L"\\\\.\\pipe\\ScreenPadHelper";
@@ -446,12 +447,26 @@ static std::wstring IniStr(const wchar_t* sec, const wchar_t* key, const wchar_t
 static void IniSet(const wchar_t* sec, const wchar_t* key, const std::wstring& v) { WritePrivateProfileStringW(sec, key, v.c_str(), g_ini.c_str()); }
 static void IniSetInt(const wchar_t* sec, const wchar_t* key, int v) { IniSet(sec, key, std::to_wstring(v)); }
 
+// settings.ini is written with a backup copy (settings.ini.bak). If the main file is missing,
+// empty or unreadable at startup, the backup is restored instead of starting from the defaults.
+static bool IniLooksValid(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) || fa.nFileSizeLow < 10) return false;
+    wchar_t b[16]; return GetPrivateProfileStringW(L"Display", L"Brightness", L"", b, _countof(b), path.c_str()) > 0;
+}
+static void BackupConfig() { CopyFileW(g_ini.c_str(), (g_ini + L".bak").c_str(), FALSE); }
+
 static void LoadConfig() {
     PWSTR ad = nullptr; SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, NULL, &ad);
     std::wstring dir = std::wstring(ad) + L"\\ScreenPadController"; CoTaskMemFree(ad);
     CreateDirectoryW(dir.c_str(), NULL);
     g_ini = dir + L"\\settings.ini";
     g_logPath = dir + L"\\log.txt";
+    std::wstring bak = g_ini + L".bak";
+    if (!IniLooksValid(g_ini) && IniLooksValid(bak)) {
+        CopyFileW(bak.c_str(), g_ini.c_str(), FALSE);
+        Log(L"settings.ini missing or damaged, restored from settings.ini.bak");
+    }
     g_cfg.brightness = std::max(5, std::min(100, IniInt(L"Display", L"Brightness", 100)));
     g_cfg.dark = IniInt(L"Display", L"Dark", 1) != 0;
     g_cfg.batterySaver = IniInt(L"Display", L"BatterySaver", 1) != 0;
@@ -482,6 +497,8 @@ static void SaveConfig() {
     WritePrivateProfileSectionW(L"Launcher", L"\0", g_ini.c_str());
     IniSetInt(L"Launcher", L"Count", (int)g_cfg.apps.size());
     for (size_t i = 0; i < g_cfg.apps.size(); i++) IniSet(L"Launcher", (L"App" + std::to_wstring(i)).c_str(), g_cfg.apps[i]);
+    if (IniLooksValid(g_ini)) BackupConfig();
+    else Log(L"warning: settings.ini could not be written (%s)", g_ini.c_str());
 }
 
 static const wchar_t* STARTUP_LNK_NAME = L"ScreenPad Controller.lnk";
@@ -503,7 +520,9 @@ static void ApplyAutostart() {
     std::wstring lnk = std::wstring(dir) + L"\\" + STARTUP_LNK_NAME;
     CoTaskMemFree(dir);
     if (g_cfg.autostart) {
-        std::wstring exe = ExePath(), wd = exe.substr(0, exe.find_last_of(L'\\'));
+        // always start the installed copy (Program Files) when there is one, even if another copy is running now
+        std::wstring exe = GetFileAttributesW(InstalledExe().c_str()) != INVALID_FILE_ATTRIBUTES ? InstalledExe() : ExePath();
+        std::wstring wd = exe.substr(0, exe.find_last_of(L'\\'));
         IShellLinkW* sl = nullptr;
         if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&sl)))) {
             sl->SetPath(exe.c_str());
@@ -528,20 +547,20 @@ static void ApplyAutostart() {
 enum ItemId { I_BRIGHT, I_MOVE, I_SWAP, I_DESKTOP, I_MIC, I_KBD, I_MOUSE, I_SNIP, I_CLIP, I_PRTSC, I_G1, I_G2, I_G3, I_G4, I_COUNT };
 struct ItemDef { const wchar_t* key; const wchar_t* nameEn; const wchar_t* nameFr; const wchar_t* descEn; const wchar_t* descFr; wchar_t glyph; };
 static const ItemDef ITEMS[I_COUNT] = {
-    { L"bright",  L"Brightness",        L"Luminosité",       L"ScreenPad brightness",                     L"Régler la luminosité du ScreenPad",              0xE706 },
-    { L"move",    L"App Navigator",     L"App Navigator",    L"Send the active window to the other screen", L"Envoyer la fenêtre active sur l'autre écran",  0xE8A7 },
-    { L"swap",    L"Task Swap",         L"Task Swap",        L"Swap the windows of both screens",         L"Échanger les fenêtres des deux écrans",          0xE8AB },
-    { L"desktop", L"ScreenPad desktop", L"Bureau ScreenPad", L"Minimize / restore the ScreenPad windows",  L"Réduire / restaurer les fenêtres du ScreenPad",  0xE80F },
-    { L"mic",     L"Microphone",        L"Microphone",       L"Mute / unmute the microphone",             L"Couper / réactiver le micro",                    0xE720 },
-    { L"kbd",     L"Keyboard Lock",     L"Keyboard Lock",    L"Lock the keyboard (Ctrl+Alt+K unlocks)",   L"Bloquer le clavier (Ctrl+Alt+K débloque)",       0xE765 },
-    { L"mouse",   L"Mouse Locker",      L"Mouse Locker",     L"Keep the mouse on the main screen",        L"Garder la souris sur l'écran principal",         0xE962 },
-    { L"snip",    L"Snipping Tool",     L"Capture d'écran",  L"Capture part of the screen",               L"Capture d'une zone de l'écran",                  0xE924 },
+    { L"bright",  L"Brightness",        L"LuminositÃ©",       L"ScreenPad brightness",                     L"RÃ©gler la luminositÃ© du ScreenPad",              0xE706 },
+    { L"move",    L"App Navigator",     L"App Navigator",    L"Send the active window to the other screen", L"Envoyer la fenÃªtre active sur l'autre Ã©cran",  0xE8A7 },
+    { L"swap",    L"Task Swap",         L"Task Swap",        L"Swap the windows of both screens",         L"Ã‰changer les fenÃªtres des deux Ã©crans",          0xE8AB },
+    { L"desktop", L"ScreenPad desktop", L"Bureau ScreenPad", L"Minimize / restore the ScreenPad windows",  L"RÃ©duire / restaurer les fenÃªtres du ScreenPad",  0xE80F },
+    { L"mic",     L"Microphone",        L"Microphone",       L"Mute / unmute the microphone",             L"Couper / rÃ©activer le micro",                    0xE720 },
+    { L"kbd",     L"Keyboard Lock",     L"Keyboard Lock",    L"Lock the keyboard (Ctrl+Alt+K unlocks)",   L"Bloquer le clavier (Ctrl+Alt+K dÃ©bloque)",       0xE765 },
+    { L"mouse",   L"Mouse Locker",      L"Mouse Locker",     L"Keep the mouse on the main screen",        L"Garder la souris sur l'Ã©cran principal",         0xE962 },
+    { L"snip",    L"Snipping Tool",     L"Capture d'Ã©cran",  L"Capture part of the screen",               L"Capture d'une zone de l'Ã©cran",                  0xE924 },
     { L"clip",    L"Clipboard",         L"Presse-papiers",   L"Clipboard history",                        L"Historique du presse-papiers",                   0xE77F },
-    { L"prtsc",   L"Print Screen",      L"Impr. écran",      L"Copy the whole screen",                    L"Copier tout l'écran",                            0xE7F4 },
-    { L"g1",      L"Task Group 1",      L"Task Group 1",     L"Restore window group 1",                   L"Restaurer le groupe de fenêtres 1",              0xE7C4 },
-    { L"g2",      L"Task Group 2",      L"Task Group 2",     L"Restore window group 2",                   L"Restaurer le groupe de fenêtres 2",              0xE7C4 },
-    { L"g3",      L"Task Group 3",      L"Task Group 3",     L"Restore window group 3",                   L"Restaurer le groupe de fenêtres 3",              0xE7C4 },
-    { L"g4",      L"Task Group 4",      L"Task Group 4",     L"Restore window group 4",                   L"Restaurer le groupe de fenêtres 4",              0xE7C4 },
+    { L"prtsc",   L"Print Screen",      L"Impr. Ã©cran",      L"Copy the whole screen",                    L"Copier tout l'Ã©cran",                            0xE7F4 },
+    { L"g1",      L"Task Group 1",      L"Task Group 1",     L"Restore window group 1",                   L"Restaurer le groupe de fenÃªtres 1",              0xE7C4 },
+    { L"g2",      L"Task Group 2",      L"Task Group 2",     L"Restore window group 2",                   L"Restaurer le groupe de fenÃªtres 2",              0xE7C4 },
+    { L"g3",      L"Task Group 3",      L"Task Group 3",     L"Restore window group 3",                   L"Restaurer le groupe de fenÃªtres 3",              0xE7C4 },
+    { L"g4",      L"Task Group 4",      L"Task Group 4",     L"Restore window group 4",                   L"Restaurer le groupe de fenÃªtres 4",              0xE7C4 },
 };
 static const wchar_t* ItemName(int i) { return T(ITEMS[i].nameEn, ITEMS[i].nameFr); }
 static const wchar_t* ItemDesc(int i) { return T(ITEMS[i].descEn, ITEMS[i].descFr); }
@@ -921,11 +940,11 @@ static void ApplyMode(const Mode& m) {
         dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
         return ChangeDisplaySettingsExW(g_pad.dev.c_str(), &dm, NULL, CDS_UPDATEREGISTRY, NULL) == DISP_CHANGE_SUCCESSFUL;
     };
-    if (!set(m)) { MessageBoxW(g_bar, T(L"This mode could not be applied.", L"Ce mode n'a pas pu être appliqué."), APP_NAME, MB_ICONWARNING | MB_TOPMOST); return; }
+    if (!set(m)) { MessageBoxW(g_bar, T(L"This mode could not be applied.", L"Ce mode n'a pas pu Ãªtre appliquÃ©."), APP_NAME, MB_ICONWARNING | MB_TOPMOST); return; }
     typedef int(WINAPI * MBT)(HWND, LPCWSTR, LPCWSTR, UINT, WORD, DWORD);
     auto mbt = (MBT)GetProcAddress(GetModuleHandleW(L"user32.dll"), "MessageBoxTimeoutW");
     const wchar_t* q = T(L"Keep these display settings?\nGoing back to the previous settings in 15 seconds.",
-                         L"Conserver ces paramètres d'affichage ?\nRetour automatique aux anciens paramètres dans 15 secondes.");
+                         L"Conserver ces paramÃ¨tres d'affichage ?\nRetour automatique aux anciens paramÃ¨tres dans 15 secondes.");
     g_modal = true;
     int r = mbt ? mbt(NULL, q, APP_NAME, MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND, 0, 15000)
                 : MessageBoxW(NULL, q, APP_NAME, MB_YESNO | MB_TOPMOST);
@@ -1199,7 +1218,7 @@ static void Note(Ctx& c, const std::wstring& s, float h = 40) {
 }
 
 // ---------------------------------------------------------------- pages
-static std::wstring ModeText(const Mode& m) { return Fmt(L"%u × %u · %u Hz", m.w, m.h, m.hz); }
+static std::wstring ModeText(const Mode& m) { return Fmt(L"%u Ã— %u Â· %u Hz", m.w, m.h, m.hz); }
 static void ToggleAsus();
 static void RunSetup(const wchar_t* args);
 static void QuitApp();
@@ -1225,13 +1244,13 @@ static void PageBrightness(Ctx& c) {
     c.y += SF(56);
     Segmented(c, L"", { L"25 %", L"50 %", L"75 %", L"100 %" }, -1, [](int i) {
         g_cfg.brightness = (i + 1) * 25; ApplyBrightness(); SaveConfig(); Redraw(); });
-    Row(c, L"ScreenPad Plus battery saver", T(L"Lower the brightness in battery saver mode", L"Baisse la luminosité en mode économiseur"),
+    Row(c, L"ScreenPad Plus battery saver", T(L"Lower the brightness in battery saver mode", L"Baisse la luminositÃ© en mode Ã©conomiseur"),
         g_cfg.batterySaver ? V_ON : V_OFF, L"",
         [] { g_cfg.batterySaver = !g_cfg.batterySaver; SaveConfig(); ApplyBrightness(); Redraw(); });
     c.y += SF(8);
-    Note(c, g_hw ? T(L"Hardware backlight (ScreenPad Helper service running).", L"Rétroéclairage matériel (service ScreenPad Helper actif).")
-                 : T(L"Software mode (50 to 100 %). Install the helper in Settings › System to drive the real backlight down to 5 %.",
-                     L"Mode logiciel (50 à 100 %). Installe le service dans Settings › Système pour piloter le vrai rétroéclairage jusqu'à 5 %."), 48);
+    Note(c, g_hw ? T(L"Hardware backlight (ScreenPad Helper service running).", L"RÃ©troÃ©clairage matÃ©riel (service ScreenPad Helper actif).")
+                 : T(L"Software mode (50 to 100 %). Install the helper in Settings â€º System to drive the real backlight down to 5 %.",
+                     L"Mode logiciel (50 Ã  100 %). Installe le service dans Settings â€º SystÃ¨me pour piloter le vrai rÃ©troÃ©clairage jusqu'Ã  5 %."), 48);
 }
 
 static void PageLauncher(Ctx& c) {
@@ -1249,7 +1268,7 @@ static void PageLauncher(Ctx& c) {
             if (ic) c.g.DrawImage(ic, RectF(cell.X + (cw - is) / 2, cell.Y + SF(14), is, is));
             Txt(c.g, AppName(path), RectF(cell.X + SF(6), cell.Y + SF(60), cw - SF(12), SF(26)), SF(12), c.t.text, FontStyleRegular, StringAlignmentCenter);
             AddHit(c, cell, [path] { LaunchApp(path); }, 0, [i] {
-                std::wstring q = Fmt(T(L"Remove \"%s\" from the Launcher?", L"Retirer « %s » du Launcher ?"), AppName(g_cfg.apps[i]).c_str());
+                std::wstring q = Fmt(T(L"Remove \"%s\" from the Launcher?", L"Retirer Â« %s Â» du Launcher ?"), AppName(g_cfg.apps[i]).c_str());
                 if (MessageBoxW(g_bar, q.c_str(), APP_NAME, MB_YESNO | MB_TOPMOST) == IDYES) {
                     g_cfg.apps.erase(g_cfg.apps.begin() + i); SaveConfig(); Redraw();
                 } });
@@ -1270,8 +1289,8 @@ static void PageLauncher(Ctx& c) {
         }
     }
     c.y += ((n + cols) / cols) * (chh + gap) + SF(6);
-    Segmented(c, T(L"Size of opened windows", L"Taille des fenêtres ouvertes"),
-              { T(L"One-third", L"Un tiers"), T(L"Half", L"Moitié"), T(L"Full", L"Plein") }, g_cfg.launchSize,
+    Segmented(c, T(L"Size of opened windows", L"Taille des fenÃªtres ouvertes"),
+              { T(L"One-third", L"Un tiers"), T(L"Half", L"MoitiÃ©"), T(L"Full", L"Plein") }, g_cfg.launchSize,
               [](int i) { g_cfg.launchSize = i; SaveConfig(); Redraw(); });
     Note(c, T(L"Tap an app to open it on the ScreenPad. Long press (or right click) to remove it.",
               L"Touche une app pour l'ouvrir sur le ScreenPad. Appui long (ou clic droit) pour la retirer."), 40);
@@ -1286,7 +1305,7 @@ static void PickWallpaper() {
     g_modal = true; BOOL ok = GetOpenFileNameW(&of); g_modal = false; Activity();
     if (ok) {
         if (SetPadWallpaper(file)) { g_cfg.wallpaper = file; SaveConfig(); }
-        else MessageBoxW(g_bar, T(L"Could not set this wallpaper on the ScreenPad.", L"Impossible d'appliquer ce fond d'écran au ScreenPad."),
+        else MessageBoxW(g_bar, T(L"Could not set this wallpaper on the ScreenPad.", L"Impossible d'appliquer ce fond d'Ã©cran au ScreenPad."),
                          APP_NAME, MB_ICONWARNING | MB_TOPMOST);
     }
     Redraw();
@@ -1294,18 +1313,18 @@ static void PickWallpaper() {
 
 static void PageSettings(Ctx& c) {
     Section(c, L"SCREENPAD PLUS DISPLAY");
-    Row(c, T(L"Brightness", L"Luminosité"), L"", V_NEXT, std::to_wstring(g_cfg.brightness) + L" %", [] { OpenPage(PG_BRIGHT); });
-    Row(c, T(L"Background", L"Fond d'écran"),
+    Row(c, T(L"Brightness", L"LuminositÃ©"), L"", V_NEXT, std::to_wstring(g_cfg.brightness) + L" %", [] { OpenPage(PG_BRIGHT); });
+    Row(c, T(L"Background", L"Fond d'Ã©cran"),
         g_cfg.wallpaper.empty() ? T(L"Windows wallpaper", L"Fond de Windows") : std::wstring(PathFindFileNameW(g_cfg.wallpaper.c_str())),
-        V_TEXT, T(L"Browse…", L"Parcourir…"), PickWallpaper);
-    Segmented(c, T(L"Theme", L"Thème"), { T(L"Dark", L"Sombre"), T(L"Light", L"Clair") }, g_cfg.dark ? 0 : 1,
+        V_TEXT, T(L"Browseâ€¦", L"Parcourirâ€¦"), PickWallpaper);
+    Segmented(c, T(L"Theme", L"ThÃ¨me"), { T(L"Dark", L"Sombre"), T(L"Light", L"Clair") }, g_cfg.dark ? 0 : 1,
               [](int i) { g_cfg.dark = i == 0; SaveConfig(); UpdateDot(); Redraw(); });
-    Row(c, T(L"Resolution", L"Résolution"), L"", V_NEXT,
+    Row(c, T(L"Resolution", L"RÃ©solution"), L"", V_NEXT,
         g_havePad ? ModeText(CurrentPadMode()) : T(L"No ScreenPad", L"ScreenPad absent"), [] { OpenPage(PG_RES); });
 
     Section(c, L"CONTROL CENTER");
     Row(c, T(L"Customize Control Center", L"Personnaliser le Control Center"),
-        Fmt(T(L"%d items shown", L"%d éléments affichés"), (int)ItemList().size()), V_NEXT, L"", [] { OpenPage(PG_ITEMS); });
+        Fmt(T(L"%d items shown", L"%d Ã©lÃ©ments affichÃ©s"), (int)ItemList().size()), V_NEXT, L"", [] { OpenPage(PG_ITEMS); });
     Segmented(c, T(L"Position", L"Position"), { T(L"Left", L"Gauche"), T(L"Right", L"Droite") }, g_cfg.side,
               [](int i) { g_cfg.side = i; SaveConfig(); LayoutWindows(); });
     int ah = g_cfg.autoHide == 0 ? 0 : g_cfg.autoHide <= 5 ? 1 : g_cfg.autoHide <= 10 ? 2 : 3;
@@ -1313,37 +1332,37 @@ static void PageSettings(Ctx& c) {
               [](int i) { static const int v[] = { 0, 5, 10, 30 }; g_cfg.autoHide = v[i]; SaveConfig(); Redraw(); });
 
     Section(c, L"WINDOW CONTROL");
-    Segmented(c, T(L"Default app size (Launcher)", L"Taille par défaut (Launcher)"),
-              { T(L"One-third", L"Un tiers"), T(L"Half", L"Moitié"), T(L"Full", L"Plein") }, g_cfg.launchSize,
+    Segmented(c, T(L"Default app size (Launcher)", L"Taille par dÃ©faut (Launcher)"),
+              { T(L"One-third", L"Un tiers"), T(L"Half", L"MoitiÃ©"), T(L"Full", L"Plein") }, g_cfg.launchSize,
               [](int i) { g_cfg.launchSize = i; SaveConfig(); Redraw(); });
-    Row(c, L"Task Groups", T(L"Capture and restore 4 window groups", L"Capturer et restaurer 4 groupes de fenêtres"), V_NEXT, L"",
+    Row(c, L"Task Groups", T(L"Capture and restore 4 window groups", L"Capturer et restaurer 4 groupes de fenÃªtres"), V_NEXT, L"",
         [] { OpenPage(PG_GROUPS); });
 
-    Section(c, T(L"POWER", L"ÉNERGIE"));
-    Row(c, L"ScreenPad Plus battery saver", T(L"Lower the brightness in battery saver mode", L"Baisse la luminosité en mode économiseur"),
+    Section(c, T(L"POWER", L"Ã‰NERGIE"));
+    Row(c, L"ScreenPad Plus battery saver", T(L"Lower the brightness in battery saver mode", L"Baisse la luminositÃ© en mode Ã©conomiseur"),
         g_cfg.batterySaver ? V_ON : V_OFF, L"",
         [] { g_cfg.batterySaver = !g_cfg.batterySaver; SaveConfig(); ApplyBrightness(); Redraw(); });
 
-    Section(c, T(L"SYSTEM", L"SYSTÈME"));
-    Row(c, T(L"Hardware backlight", L"Rétroéclairage matériel"),
+    Section(c, T(L"SYSTEM", L"SYSTÃˆME"));
+    Row(c, T(L"Hardware backlight", L"RÃ©troÃ©clairage matÃ©riel"),
         g_hw ? T(L"ScreenPad Helper service running", L"Service ScreenPad Helper actif")
-             : T(L"Helper not installed (admin, once)", L"Service non installé (droits admin, une fois)"),
+             : T(L"Helper not installed (admin, once)", L"Service non installÃ© (droits admin, une fois)"),
         g_hw ? V_TEXT : V_NEXT, g_hw ? T(L"On", L"Actif") : T(L"Install", L"Installer"),
         g_hw ? std::function<void()>() : std::function<void()>([] { RunSetup(L"--install"); }));
-    Row(c, T(L"Start with Windows", L"Démarrer avec Windows"), L"", g_cfg.autostart ? V_ON : V_OFF, L"",
+    Row(c, T(L"Start with Windows", L"DÃ©marrer avec Windows"), L"", g_cfg.autostart ? V_ON : V_OFF, L"",
         [] { g_cfg.autostart = !g_cfg.autostart; SaveConfig(); ApplyAutostart(); Redraw(); });
     Row(c, L"ASUS ScreenXpert",
         g_asusEnabled ? T(L"ASUS services running (can block the ScreenPad)", L"Services ASUS actifs (peuvent bloquer le ScreenPad)")
-                      : T(L"ASUS services turned off", L"Services ASUS désactivés"),
-        V_TEXT, g_asusEnabled ? T(L"Turn off", L"Désactiver") : T(L"Turn back on", L"Réactiver"), ToggleAsus);
-    Segmented(c, T(L"Language", L"Langue"), { L"Auto", L"English", L"Français" }, g_langSetting,
+                      : T(L"ASUS services turned off", L"Services ASUS dÃ©sactivÃ©s"),
+        V_TEXT, g_asusEnabled ? T(L"Turn off", L"DÃ©sactiver") : T(L"Turn back on", L"RÃ©activer"), ToggleAsus);
+    Segmented(c, T(L"Language", L"Langue"), { L"Auto", L"English", L"FranÃ§ais" }, g_langSetting,
               [](int i) { g_langSetting = i; ResolveLang(); SaveConfig(); Redraw(); });
-    Row(c, T(L"About", L"À propos"), L"", V_NEXT, Fmt(L"Version %s", APP_VER), [] { OpenPage(PG_ABOUT); });
+    Row(c, T(L"About", L"Ã€ propos"), L"", V_NEXT, Fmt(L"Version %s", APP_VER), [] { OpenPage(PG_ABOUT); });
     c.y += SF(10);
 }
 
 static void PageResolution(Ctx& c) {
-    if (!g_havePad) { Note(c, T(L"The ScreenPad was not found.", L"Le ScreenPad n'est pas détecté."), 30); return; }
+    if (!g_havePad) { Note(c, T(L"The ScreenPad was not found.", L"Le ScreenPad n'est pas dÃ©tectÃ©."), 30); return; }
     Mode cur = CurrentPadMode();
     Section(c, T(L"SCREENPAD MODES", L"MODES DU SCREENPAD"));
     for (const Mode& m : PadModes()) {
@@ -1353,12 +1372,12 @@ static void PageResolution(Ctx& c) {
     }
     c.y += SF(8);
     Note(c, T(L"After a change you have 15 seconds to confirm, otherwise the previous mode comes back.",
-              L"Après un changement, tu as 15 secondes pour confirmer, sinon l'ancien mode revient."), 40);
+              L"AprÃ¨s un changement, tu as 15 secondes pour confirmer, sinon l'ancien mode revient."), 40);
 }
 
 static void PageItems(Ctx& c) {
     auto list = ItemList();
-    Section(c, T(L"SHOWN IN THE BAR", L"AFFICHÉS DANS LA BARRE"));
+    Section(c, T(L"SHOWN IN THE BAR", L"AFFICHÃ‰S DANS LA BARRE"));
     for (size_t k = 0; k < list.size(); k++) {
         int id = list[k];
         Row(c, ItemName(id), ItemDesc(id), V_ON, L"", [id] {
@@ -1379,16 +1398,16 @@ static void PageItems(Ctx& c) {
     }
     c.y += SF(6);
     Note(c, Fmt(T(L"The bar shows up to %d items. The arrow moves an item up.",
-                  L"La barre affiche jusqu'à %d éléments. La flèche fait monter un élément."), MaxBarItems()), 40);
+                  L"La barre affiche jusqu'Ã  %d Ã©lÃ©ments. La flÃ¨che fait monter un Ã©lÃ©ment."), MaxBarItems()), 40);
 }
 
 static void PageGroups(Ctx& c) {
     Note(c, T(L"Arrange your windows on both screens, then \"Capture\". \"Restore\" puts them back (and relaunches closed apps).",
-              L"Place tes fenêtres sur les deux écrans, puis « Capturer ». « Restaurer » les remet en place (et relance les apps fermées)."), 56);
+              L"Place tes fenÃªtres sur les deux Ã©crans, puis Â« Capturer Â». Â« Restaurer Â» les remet en place (et relance les apps fermÃ©es)."), 56);
     for (int g = 1; g <= 4; g++) {
         int n = GroupCount(g);
         Txt(c.g, Fmt(L"Task Group %d", g), RectF(c.pad, c.y + SF(6), c.W - 2 * c.pad, SF(24)), SF(15), c.t.text);
-        Txt(c.g, n ? Fmt(T(L"%d windows", L"%d fenêtres"), n) : T(L"Empty", L"Vide"),
+        Txt(c.g, n ? Fmt(T(L"%d windows", L"%d fenÃªtres"), n) : T(L"Empty", L"Vide"),
             RectF(c.pad, c.y + SF(6), c.W - 2 * c.pad, SF(24)), SF(12), c.t.sub, FontStyleRegular, StringAlignmentFar);
         c.y += SF(36);
         float bw = (c.W - 2 * c.pad - SF(16)) / 3;
@@ -1398,18 +1417,18 @@ static void PageGroups(Ctx& c) {
         c.y += SF(34) + SF(18);
     }
     Note(c, T(L"Add \"Task Group 1-4\" in Customize Control Center to launch them from the bar.",
-              L"Ajoute « Task Group 1-4 » dans Personnaliser le Control Center pour les lancer depuis la barre."), 40);
+              L"Ajoute Â« Task Group 1-4 Â» dans Personnaliser le Control Center pour les lancer depuis la barre."), 40);
 }
 
 static void PageAbout(Ctx& c) {
-    Row(c, APP_NAME, T(L"Lightweight replacement for ASUS ScreenXpert", L"Remplacement léger d'ASUS ScreenXpert"), V_TEXT, Fmt(L"v%s", APP_VER));
-    Row(c, L"ScreenPad", g_havePad ? g_pad.dev : T(L"Not found", L"Non détecté"), V_TEXT,
-        g_havePad ? Fmt(L"%ld × %ld", g_pad.rc.right - g_pad.rc.left, g_pad.rc.bottom - g_pad.rc.top) : L"");
-    Row(c, T(L"Brightness", L"Luminosité"), g_hw ? T(L"Hardware backlight", L"Rétroéclairage matériel") : T(L"Software gamma", L"Gamma logiciel"), V_NONE);
+    Row(c, APP_NAME, T(L"Lightweight replacement for ASUS ScreenXpert", L"Remplacement lÃ©ger d'ASUS ScreenXpert"), V_TEXT, Fmt(L"v%s", APP_VER));
+    Row(c, L"ScreenPad", g_havePad ? g_pad.dev : T(L"Not found", L"Non dÃ©tectÃ©"), V_TEXT,
+        g_havePad ? Fmt(L"%ld Ã— %ld", g_pad.rc.right - g_pad.rc.left, g_pad.rc.bottom - g_pad.rc.top) : L"");
+    Row(c, T(L"Brightness", L"LuminositÃ©"), g_hw ? T(L"Hardware backlight", L"RÃ©troÃ©clairage matÃ©riel") : T(L"Software gamma", L"Gamma logiciel"), V_NONE);
     Section(c, T(L"SHORTCUTS", L"RACCOURCIS"));
     Row(c, T(L"Show / hide the bar", L"Afficher / masquer la barre"), L"", V_TEXT, L"Ctrl+Alt+S");
     Row(c, L"Mouse Locker", L"", V_TEXT, L"Ctrl+Alt+M");
-    Row(c, T(L"Unlock the keyboard", L"Débloquer le clavier"), L"", V_TEXT, L"Ctrl+Alt+K");
+    Row(c, T(L"Unlock the keyboard", L"DÃ©bloquer le clavier"), L"", V_TEXT, L"Ctrl+Alt+K");
     c.y += SF(16);
     Button(c, RectF(c.pad, c.y, c.W - 2 * c.pad, SF(40)), T(L"Quit ScreenPad Controller", L"Quitter ScreenPad Controller"), true, QuitApp);
     c.y += SF(56);
@@ -1420,13 +1439,13 @@ static void DrawPanel(Graphics& g, float W, float H) {
     float hh = SF(60);
     std::wstring title; Page back = PG_NONE;
     switch (g_page) {
-    case PG_BRIGHT: title = T(L"Brightness", L"Luminosité"); break;
+    case PG_BRIGHT: title = T(L"Brightness", L"LuminositÃ©"); break;
     case PG_LAUNCH: title = L"Launcher"; break;
     case PG_SETTINGS: title = L"Settings"; break;
-    case PG_RES: title = T(L"Resolution", L"Résolution"); back = PG_SETTINGS; break;
+    case PG_RES: title = T(L"Resolution", L"RÃ©solution"); back = PG_SETTINGS; break;
     case PG_ITEMS: title = L"Control Center"; back = PG_SETTINGS; break;
     case PG_GROUPS: title = L"Task Groups"; back = PG_SETTINGS; break;
-    case PG_ABOUT: title = T(L"About", L"À propos"); back = PG_SETTINGS; break;
+    case PG_ABOUT: title = T(L"About", L"Ã€ propos"); back = PG_SETTINGS; break;
     default: return;
     }
     Ctx c{ g, hh - g_scroll, W, SF(20), hh, H, t };
@@ -1481,7 +1500,7 @@ static void RunSetup(const wchar_t* args) {
     DWORD r = RunElevated(args, g_bar);
     g_modal = false; Activity();
     Log(L"%s -> exit code %lu", args, r);
-    if (r != 0) { MessageBoxW(g_bar, T(L"Setup cancelled or failed.", L"Installation annulée ou impossible."), APP_NAME, MB_ICONWARNING | MB_TOPMOST); return; }
+    if (r != 0) { MessageBoxW(g_bar, T(L"Setup cancelled or failed.", L"Installation annulÃ©e ou impossible."), APP_NAME, MB_ICONWARNING | MB_TOPMOST); return; }
     g_asusEnabled = AsusServicesEnabled();
     std::wstring inst = InstalledExe();
     if (!SamePath(inst, ExePath())) {           // continue from the installed copy (it rewrites the Startup shortcut)
@@ -1495,7 +1514,7 @@ static void ToggleAsus() {
     g_modal = true;
     DWORD r = RunElevated(g_asusEnabled ? L"--asus off" : L"--asus on", g_bar);
     g_modal = false; Activity();
-    if (r != 0) MessageBoxW(g_bar, T(L"Cancelled.", L"Opération annulée."), APP_NAME, MB_ICONWARNING | MB_TOPMOST);
+    if (r != 0) MessageBoxW(g_bar, T(L"Cancelled.", L"OpÃ©ration annulÃ©e."), APP_NAME, MB_ICONWARNING | MB_TOPMOST);
     g_asusEnabled = AsusServicesEnabled();
     Log(L"ASUS ScreenXpert services now %s", g_asusEnabled ? L"on" : L"off");
     Redraw();
@@ -1503,13 +1522,13 @@ static void ToggleAsus() {
 static void FirstRunSetup() {
     const wchar_t* msg = T(
         L"Set up ScreenPad Controller?\n\n"
-        L"•  install the small helper service: real backlight control, and it turns the ScreenPad on at every boot\n"
-        L"•  turn off ASUS ScreenXpert so it stops fighting for the ScreenPad\n\n"
-        L"One admin (UAC) prompt. You can also do it later in Settings › System.",
+        L"â€¢  install the small helper service: real backlight control, and it turns the ScreenPad on at every boot\n"
+        L"â€¢  turn off ASUS ScreenXpert so it stops fighting for the ScreenPad\n\n"
+        L"One admin (UAC) prompt. You can also do it later in Settings â€º System.",
         L"Configurer ScreenPad Controller ?\n\n"
-        L"•  installer le petit service : vrai réglage du rétroéclairage, et il rallume le ScreenPad à chaque démarrage\n"
-        L"•  désactiver ASUS ScreenXpert pour qu'il arrête de bloquer le ScreenPad\n\n"
-        L"Une seule demande admin (UAC). Tu peux aussi le faire plus tard dans Settings › Système.");
+        L"â€¢  installer le petit service : vrai rÃ©glage du rÃ©troÃ©clairage, et il rallume le ScreenPad Ã  chaque dÃ©marrage\n"
+        L"â€¢  dÃ©sactiver ASUS ScreenXpert pour qu'il arrÃªte de bloquer le ScreenPad\n\n"
+        L"Une seule demande admin (UAC). Tu peux aussi le faire plus tard dans Settings â€º SystÃ¨me.");
     g_modal = true;
     int r = MessageBoxW(NULL, msg, APP_NAME, MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
     g_modal = false;
@@ -1585,6 +1604,13 @@ static LRESULT CALLBACK BarProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_POWERBROADCAST:
         if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) { FindMonitors(); LayoutWindows(); SetTimer(h, T_APPLY, 1500, NULL); }
         return TRUE;
+    case WM_CLOSE:                            // only "Quit" closes the app (it calls DestroyWindow directly)
+        Log(L"close request ignored (use Settings > About > Quit)");
+        return 0;
+    case WM_QUERYENDSESSION: return TRUE;
+    case WM_ENDSESSION:
+        if (w) { SaveConfig(); Log(L"Windows is shutting down / signing out"); }
+        return 0;
     case WM_DESTROY:
         SetKbdLock(false); ClipCursor(NULL);
         PostQuitMessage(0); return 0;
@@ -1650,6 +1676,35 @@ static LRESULT CALLBACK DotProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
+// ============================================================================ crash safety
+// If something goes really wrong, write it in log.txt, put the ScreenPad back to full brightness
+// (gamma mode) and start again instead of silently disappearing. Max 3 restarts in 2 minutes.
+static LONG WINAPI CrashHandler(EXCEPTION_POINTERS* ep) {
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1)) return EXCEPTION_EXECUTE_HANDLER;
+    DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+    void* addr = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    Log(L"CRASH: exception 0x%08lX at %p", code, addr);
+    if (g_kbHook) UnhookWindowsHookEx(g_kbHook);
+    ClipCursor(NULL);
+    if (g_gammaDimmed) SetGamma(1.f);
+    ULONGLONG now = GetTickCount64() / 1000;
+    int last = IniInt(L"App", L"CrashTime", 0), count = IniInt(L"App", L"CrashCount", 0);
+    count = (now - (ULONGLONG)last < 120) ? count + 1 : 1;
+    IniSetInt(L"App", L"CrashTime", (int)now); IniSetInt(L"App", L"CrashCount", count);
+    if (count <= 3) {
+        std::wstring exe = ExePath();
+        ShellExecuteW(NULL, L"open", exe.c_str(), L"--relaunch", NULL, SW_SHOWNORMAL);
+        Log(L"restarting after crash (%d/3)", count);
+    } else Log(L"too many crashes in a row, not restarting");
+    TerminateProcess(GetCurrentProcess(), 1);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+static void TerminateHandler() {
+    Log(L"CRASH: unhandled C++ exception");
+    RaiseException(0xE0000001, EXCEPTION_NONCONTINUABLE, 0, NULL);
+}
+
 // ============================================================================ entry
 static HWND MakeWindow(const wchar_t* cls, WNDPROC proc, DWORD ex) {
     WNDCLASSEXW wc = { sizeof(wc) };
@@ -1690,6 +1745,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd, int) {
         }
     }
 
+    SetUnhandledExceptionFilter(CrashHandler);
+    std::set_terminate(TerminateHandler);
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     GdiplusStartupInput gsi; ULONG_PTR gtok; GdiplusStartup(&gtok, &gsi, NULL);
     { FontFamily ff(g_iconFont); if (!ff.IsAvailable()) g_iconFont = L"Segoe MDL2 Assets"; }

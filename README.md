@@ -217,7 +217,9 @@ Remove-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\ScreenPa
 - In the Launcher: long press (or right click) an app to remove it
 - *Settings › About › Quit* to close it
 
-Settings and the log are stored in `%APPDATA%\ScreenPadController` (`settings.ini`, `log.txt`).
+Settings and the log are stored in `%APPDATA%\ScreenPadController` (`settings.ini`, `log.txt`). Every change is saved right away, with a backup copy (`settings.ini.bak`) that is used if the main file is ever missing or damaged.
+
+The app only closes when you choose *Quit*. If it ever crashes, it writes what happened in `log.txt`, puts the ScreenPad back to full brightness and starts again by itself (max 3 times in 2 minutes).
 
 ### Command line
 

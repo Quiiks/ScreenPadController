@@ -1,4 +1,5 @@
-# Generates app.ico (256px PNG inside an ICO container)
+# génère app.ico : un PNG 256px mis dans un conteneur ICO (windows accepte ça depuis Vista)
+# le dessin c'est juste l'écran principal en blanc + le ScreenPad en rouge en dessous
 Add-Type -AssemblyName System.Drawing
 $size = 256
 $bmp = New-Object System.Drawing.Bitmap $size, $size
@@ -16,8 +17,9 @@ $bg = New-Object System.Drawing.Drawing2D.LinearGradientBrush ([System.Drawing.P
 $g.FillPath($bg, (RoundRect 8 8 240 240 52))
 $white = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 245, 245, 245))
 $acc = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 224, 20, 74))
-$g.FillPath($white, (RoundRect 48 56 160 84 14))    # main screen
-$g.FillPath($acc, (RoundRect 48 156 160 44 12))     # ScreenPad
+$g.FillPath($white, (RoundRect 48 56 160 84 14))    # écran principal
+$g.FillPath($acc, (RoundRect 48 156 160 44 12))     # le ScreenPad
+# header ICO à la main : 1 image, taille 0 = 256, 32 bits, le PNG commence à l'octet 22
 $g.Dispose()
 $ms = New-Object System.IO.MemoryStream
 $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)

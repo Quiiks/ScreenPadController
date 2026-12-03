@@ -1,6 +1,7 @@
 @echo off
-rem Build ScreenPad Controller (native Win32, static CRT: no runtime needed)
-rem Needs Visual Studio 2022+ or the Build Tools with "Desktop development with C++" + a Windows SDK.
+rem build de ScreenPad Controller (Win32 natif, CRT en static donc pas de runtime a installer)
+rem faut Visual Studio 2022+ ou juste les Build Tools avec "Desktop development with C++" + un Windows SDK
+rem vswhere trouve tout seul ou VS est installe, pas besoin de toucher au chemin
 setlocal
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 if not exist "%VSWHERE%" ( echo vswhere.exe not found, install Visual Studio or the Build Tools & exit /b 1 )

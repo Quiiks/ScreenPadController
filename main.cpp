@@ -1,15 +1,17 @@
-// ScreenPad Controller - tiny native replacement for ASUS ScreenXpert (ScreenPad Plus).
+// ScreenPad Controller - mon remplaçant pour ASUS ScreenXpert (ScreenPad Plus)
+// tout est dans ce fichier, c'est pas ouf niveau archi mais au moins ça build avec une seule commande
 //
-//   ScreenPadController.exe              -> the bar on the ScreenPad (runs as the user)
-//   ScreenPadController.exe --service    -> helper service (SYSTEM): ScreenPad power + hardware backlight
-//   ScreenPadController.exe --install    -> (admin) copy to Program Files, install + start the service
-//   ScreenPadController.exe --setup      -> (admin) --install + turn off ASUS ScreenXpert
-//   ScreenPadController.exe --uninstall  -> (admin) remove the service
-//   ScreenPadController.exe --asus off|on-> (admin) disable / re-enable the ASUS ScreenXpert services
+//   ScreenPadController.exe              -> la barre sur le ScreenPad (tourne en user normal)
+//   ScreenPadController.exe --service    -> le helper (service SYSTEM) : power + backlight du ScreenPad
+//   ScreenPadController.exe --install    -> (admin) copie dans Program Files + install / start du service
+//   ScreenPadController.exe --setup      -> (admin) pareil que --install + coupe ScreenXpert
+//   ScreenPadController.exe --uninstall  -> (admin) vire le service
+//   ScreenPadController.exe --asus off|on-> (admin) désactive / réactive les services ASUS ScreenXpert
 //
-// The helper talks to the ASUS ACPI interface (WMI class AsusAtkWmi_WMNB): device 0x00050031 is
-// the ScreenPad power, 0x00050032 its backlight (0-255). Without the helper the app falls back
-// to a gamma ramp on the ScreenPad display (Windows only allows ~50-100 % that way).
+// note: le backlight passe par l'ACPI ASUS (classe WMI AsusAtkWmi_WMNB), admin only.
+// device 0x00050031 = power du ScreenPad, 0x00050032 = backlight (0-255).
+// j'ai trouvé les IDs dans le driver linux asus-wmi, merci à eux
+// sans le helper on fallback sur une gamma ramp, mais windows bloque en dessous de ~50% :(
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -44,7 +46,7 @@
 
 using namespace Gdiplus;
 
-// ============================================================================ constants
+// ============================================================================ constantes
 static const wchar_t* APP_NAME = L"ScreenPad Controller";
 static const wchar_t* APP_VER = L"1.0.1";
 static const wchar_t* SVC_NAME = L"ScreenPadHelper";
@@ -66,8 +68,8 @@ static const wchar_t* ASUS_PROCESSES[] = { L"AsusAgni.exe", L"AsusAgniService.ex
 enum { T_TICK = 1, T_SLOW, T_APPLY, T_LAUNCH, T_CLIP };
 enum { HK_BAR = 1, HK_MOUSE };
 
-// ============================================================================ language (English / French)
-static int g_langSetting = 0;      // 0 = follow Windows, 1 = English, 2 = French
+// ============================================================================ langue (EN / FR)
+static int g_langSetting = 0;      // 0 = suit windows, 1 = english, 2 = français
 static bool g_fr = false;
 static void ResolveLang() {
     if (g_langSetting == 1) g_fr = false;
@@ -76,7 +78,7 @@ static void ResolveLang() {
 }
 static const wchar_t* T(const wchar_t* en, const wchar_t* fr) { return g_fr ? fr : en; }
 
-// ============================================================================ small utils
+// ============================================================================ petits utils
 static std::wstring ExePath() {
     wchar_t p[MAX_PATH]; GetModuleFileNameW(NULL, p, MAX_PATH); return p;
 }
@@ -105,7 +107,7 @@ static void Log(const wchar_t* f, ...) {
     fputwc(L'\n', fp); fclose(fp);
 }
 
-// ============================================================================ ASUS ACPI (WMI)
+// ============================================================================ ACPI ASUS via WMI (marche que en admin, d'où le service)
 class AtkWmi {
     IWbemServices* svc = nullptr;
     std::wstring path;
@@ -172,7 +174,7 @@ public:
     bool Set(DWORD dev, DWORD val) { DWORD r = 0; return Call(L"DEVS", dev, true, val, &r); }
 };
 
-// ============================================================================ helper service
+// ============================================================================ le service helper (tourne en SYSTEM)
 static SERVICE_STATUS_HANDLE g_ssh;
 static SERVICE_STATUS g_sst;
 static HANDLE g_svcStop, g_svcWake;
@@ -248,7 +250,7 @@ static void WINAPI SvcMain(DWORD, LPWSTR*) {
     SvcSetState(SERVICE_RUNNING);
 
     AtkWmi wmi;
-    for (int i = 0; i < 60 && !wmi.Init(); i++) {         // WMI can be late at boot
+    for (int i = 0; i < 60 && !wmi.Init(); i++) {         // au boot WMI est pas toujours prêt, du coup on retry pendant 1 min
         if (WaitForSingleObject(g_svcStop, 1000) == WAIT_OBJECT_0) break;
     }
     if (wmi.Ready()) SvcPowerOnAndRestore(wmi);
@@ -272,7 +274,7 @@ static void WINAPI SvcMain(DWORD, LPWSTR*) {
                 HANDLE hs[3] = { ov.hEvent, g_svcStop, g_svcWake };
                 DWORD w = WaitForMultipleObjects(3, hs, FALSE, INFINITE);
                 if (w == WAIT_OBJECT_0) { connected = true; break; }
-                if (w == WAIT_OBJECT_0 + 2) {              // resume / logon: power the ScreenPad again
+                if (w == WAIT_OBJECT_0 + 2) {              // retour de veille / login : on rallume le ScreenPad, sinon il reste noir des fois
                     if (!wmi.Ready()) wmi.Init();
                     if (wmi.Ready()) SvcPowerOnAndRestore(wmi);
                     continue;
@@ -312,7 +314,7 @@ static bool PipeCmd(const char* cmd, std::string* reply = nullptr) {
     return true;
 }
 
-// ============================================================================ admin commands
+// ============================================================================ commandes admin (--install, --setup, --asus...)
 static bool WaitServiceState(SC_HANDLE s, DWORD want, int ms) {
     SERVICE_STATUS st;
     for (int t = 0; t < ms; t += 200) {
@@ -425,15 +427,15 @@ static DWORD RunElevated(const std::wstring& args, HWND owner) {
     return code;
 }
 
-// ============================================================================ settings
+// ============================================================================ settings (ini)
 struct Config {
-    int brightness = 100;          // %
+    int brightness = 100;          // en %
     bool dark = true;
     bool batterySaver = true;
     bool autostart = true;
-    int side = 1;                  // 0 left, 1 right
-    int autoHide = 10;             // seconds, 0 = never
-    int launchSize = 1;            // 0 one-third, 1 half, 2 full
+    int side = 1;                  // 0 = gauche, 1 = droite
+    int autoHide = 10;             // en secondes, 0 = jamais
+    int launchSize = 1;            // 0 = 1/3, 1 = moitié, 2 = full
     std::wstring items = L"bright,move,swap,desktop,mic";
     std::vector<std::wstring> apps;
     std::wstring wallpaper;
@@ -447,8 +449,8 @@ static std::wstring IniStr(const wchar_t* sec, const wchar_t* key, const wchar_t
 static void IniSet(const wchar_t* sec, const wchar_t* key, const std::wstring& v) { WritePrivateProfileStringW(sec, key, v.c_str(), g_ini.c_str()); }
 static void IniSetInt(const wchar_t* sec, const wchar_t* key, int v) { IniSet(sec, key, std::to_wstring(v)); }
 
-// settings.ini is written with a backup copy (settings.ini.bak). If the main file is missing,
-// empty or unreadable at startup, the backup is restored instead of starting from the defaults.
+// le settings.ini a une copie de backup (settings.ini.bak). si au démarrage le fichier est vide,
+// cassé ou absent, on reprend le .bak au lieu de tout remettre par défaut (même idée que AIO Lite)
 static bool IniLooksValid(const std::wstring& path) {
     WIN32_FILE_ATTRIBUTE_DATA fa;
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) || fa.nFileSizeLow < 10) return false;
@@ -504,12 +506,12 @@ static void SaveConfig() {
 static const wchar_t* STARTUP_LNK_NAME = L"ScreenPad Controller.lnk";
 static const wchar_t* APPROVED_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\";
 
-// Autostart = a shortcut in the user's Startup folder (listed in Task Manager > Startup apps),
-// marked enabled (02) or disabled (03) in StartupApproved\StartupFolder. Some Windows 11 builds
-// do not launch startup entries that have no "enabled" state there.
+// autostart = un raccourci dans le dossier Startup (comme ça il apparait dans Task Manager > Startup apps)
+// + l'état "enabled" (02) / "disabled" (03) dans StartupApproved\StartupFolder.
+// sur mon win11 les entrées sans cet état se lancent juste pas au boot, j'ai mis du temps à capter
 static void ApplyAutostart() {
     HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {   // drop the old Run entry
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {   // on vire l'ancienne entrée Run (utilisée avant, plus maintenant)
         RegDeleteValueW(k, RUN_VALUE); RegCloseKey(k);
     }
     if (RegOpenKeyExW(HKEY_CURRENT_USER, (std::wstring(APPROVED_KEY) + L"Run").c_str(), 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
@@ -520,7 +522,7 @@ static void ApplyAutostart() {
     std::wstring lnk = std::wstring(dir) + L"\\" + STARTUP_LNK_NAME;
     CoTaskMemFree(dir);
     if (g_cfg.autostart) {
-        // always start the installed copy (Program Files) when there is one, even if another copy is running now
+        // toujours lancer la copie installée (Program Files) si elle existe, même si là on tourne depuis le dossier build
         std::wstring exe = GetFileAttributesW(InstalledExe().c_str()) != INVALID_FILE_ATTRIBUTES ? InstalledExe() : ExePath();
         std::wstring wd = exe.substr(0, exe.find_last_of(L'\\'));
         IShellLinkW* sl = nullptr;
@@ -543,7 +545,7 @@ static void ApplyAutostart() {
     }
 }
 
-// ============================================================================ items of the Control Center
+// ============================================================================ items du Control Center
 enum ItemId { I_BRIGHT, I_MOVE, I_SWAP, I_DESKTOP, I_MIC, I_KBD, I_MOUSE, I_SNIP, I_CLIP, I_PRTSC, I_G1, I_G2, I_G3, I_G4, I_COUNT };
 struct ItemDef { const wchar_t* key; const wchar_t* nameEn; const wchar_t* nameFr; const wchar_t* descEn; const wchar_t* descFr; wchar_t glyph; };
 static const ItemDef ITEMS[I_COUNT] = {
@@ -579,7 +581,7 @@ static void SetItemList(const std::vector<int>& v) {
     g_cfg.items = s;
 }
 
-// ============================================================================ monitors
+// ============================================================================ écrans
 struct Mon { HMONITOR h = 0; RECT rc = {}, work = {}; std::wstring dev; bool primary = false; };
 static Mon g_pad, g_main;
 static bool g_havePad = false;
@@ -596,6 +598,7 @@ static BOOL CALLBACK MonEnum(HMONITOR h, HDC, LPRECT, LPARAM p) {
     }
     return TRUE;
 }
+// TODO: tester sur d'autres laptops Duo, j'ai que le GX550LXS sous la main
 static void FindMonitors() {
     std::vector<Mon> v; EnumDisplayMonitors(NULL, NULL, MonEnum, (LPARAM)&v);
     bool had = g_havePad;
@@ -604,7 +607,7 @@ static void FindMonitors() {
     for (auto& m : v) {
         if (m.primary) continue;
         double w = m.rc.right - m.rc.left, h = m.rc.bottom - m.rc.top, ar = w / std::max(1.0, h);
-        if (ar >= 2.5 && ar > best) { best = ar; g_pad = m; g_havePad = true; }   // ScreenPad Plus = very wide strip
+        if (ar >= 2.5 && ar > best) { best = ar; g_pad = m; g_havePad = true; }   // le ScreenPad Plus c'est l'écran hyper large (ratio > 2.5), pas trouvé mieux pour le détecter
     }
     if (!g_havePad) g_pad = g_main;
     UINT dx = 96, dy = 96;
@@ -616,8 +619,8 @@ static void FindMonitors() {
 }
 static bool OnPad(HWND h) { return g_havePad && MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == g_pad.h; }
 
-// ============================================================================ brightness
-static bool g_hw = false;               // helper service reachable
+// ============================================================================ luminosité
+static bool g_hw = false;               // true si le helper répond sur le pipe
 static bool g_gammaDimmed = false;
 static ULONGLONG g_hwRetry = 0;
 
@@ -629,7 +632,7 @@ static bool SetGamma(float f) {
     HDC dc = CreateDCW(L"DISPLAY", g_pad.dev.c_str(), NULL, NULL);
     if (!dc) return false;
     bool ok = false;
-    for (; f <= 1.0001f && !ok; f += 0.05f) {           // Windows rejects ramps that are too dark: raise until accepted
+    for (; f <= 1.0001f && !ok; f += 0.05f) {           // windows refuse les ramps trop sombres, donc on remonte de 5% jusqu'à ce que ça passe
         WORD ramp[3][256];
         for (int i = 0; i < 256; i++) { WORD v = (WORD)std::min(65535.f, i * 257.f * std::min(1.f, f)); ramp[0][i] = ramp[1][i] = ramp[2][i] = v; }
         ok = SetDeviceGammaRamp(dc, ramp) != 0;
@@ -664,7 +667,7 @@ static void ApplyBrightness() {
     g_gammaDimmed = p < 100;
 }
 
-// ============================================================================ audio (microphone)
+// ============================================================================ micro
 static std::vector<IAudioEndpointVolume*> CaptureVolumes() {
     std::vector<IAudioEndpointVolume*> r;
     IMMDeviceEnumerator* en = nullptr;
@@ -694,7 +697,7 @@ static void SetMicMuted(bool m) {
     for (auto p : CaptureVolumes()) { p->SetMute(m, NULL); p->Release(); }
 }
 
-// ============================================================================ windows management
+// ============================================================================ gestion des fenêtres
 static HWND g_bar, g_panel, g_dot;
 
 static bool IsAppWindow(HWND h) {
@@ -771,7 +774,7 @@ static void SendKeys(std::vector<WORD> keys) {
     SendInput((UINT)in.size(), in.data(), sizeof(INPUT));
 }
 
-// keyboard lock
+// keyboard lock (hook clavier low level, Ctrl+Alt+K passe quand même pour débloquer)
 static HHOOK g_kbHook;
 static bool g_kbdLocked = false;
 static LRESULT CALLBACK KbProc(int code, WPARAM w, LPARAM l) {
@@ -793,7 +796,7 @@ static void SetKbdLock(bool on) {
     if (!on && g_kbHook) { UnhookWindowsHookEx(g_kbHook); g_kbHook = NULL; }
 }
 
-// mouse locker
+// mouse locker : ClipCursor sur l'écran principal, à refaire en boucle car windows le reset tout seul
 static bool g_mouseLocked = false;
 static void SetMouseLock(bool on) {
     g_mouseLocked = on;
@@ -801,7 +804,7 @@ static void SetMouseLock(bool on) {
     else { KillTimer(g_bar, T_CLIP); ClipCursor(NULL); }
 }
 
-// task groups
+// task groups : on garde l'exe + la position de chaque fenêtre dans l'ini
 static std::wstring ProcPath(HWND h) {
     DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
     HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -845,7 +848,7 @@ static void GroupRestore(int g) {
     }
 }
 
-// launcher
+// launcher (apps épinglées)
 static HWND g_launchBefore;
 static ULONGLONG g_launchStart;
 static void LaunchApp(const std::wstring& path) {
@@ -874,6 +877,7 @@ static Bitmap* AppIcon(const std::wstring& path) {
                     HDC dc = GetDC(NULL);
                     GetDIBits(dc, ii.hbmColor, 0, h, px.data(), &bi, DIB_RGB_COLORS);
                     ReleaseDC(NULL, dc);
+                    // Bitmap::FromHICON perd la transparence, donc on lit les pixels à la main
                     bool alpha = false; for (DWORD p : px) if (p >> 24) { alpha = true; break; }
                     if (!alpha) for (auto& p : px) p |= 0xFF000000;
                     Bitmap tmp(w, h, w * 4, PixelFormat32bppARGB, (BYTE*)px.data());
@@ -894,7 +898,7 @@ static std::wstring AppName(const std::wstring& path) {
     return n;
 }
 
-// wallpaper
+// wallpaper du ScreenPad (IDesktopWallpaper, ça marche écran par écran)
 static bool SetPadWallpaper(const std::wstring& path) {
     IDesktopWallpaper* dw = nullptr;
     if (FAILED(CoCreateInstance(__uuidof(DesktopWallpaper), NULL, CLSCTX_ALL, IID_PPV_ARGS(&dw)))) return false;
@@ -913,7 +917,7 @@ static bool SetPadWallpaper(const std::wstring& path) {
     return ok;
 }
 
-// resolution
+// résolution / Hz du ScreenPad
 struct Mode { DWORD w, h, hz; };
 static std::vector<Mode> PadModes() {
     std::vector<Mode> v;
@@ -952,7 +956,7 @@ static void ApplyMode(const Mode& m) {
     if (r != IDYES) set(old);
 }
 
-// ============================================================================ drawing
+// ============================================================================ dessin (GDI+)
 struct Theme { Color bg, bar, card, text, sub, line, hover; };
 static Theme TH() {
     if (g_cfg.dark) return { Color(255, 22, 22, 25), Color(255, 15, 15, 17), Color(255, 36, 36, 40), Color(255, 244, 244, 246),
@@ -1006,7 +1010,7 @@ template <class F> static void PaintBuffered(HWND h, F draw) {
     EndPaint(h, &ps);
 }
 
-// ============================================================================ UI state
+// ============================================================================ état de l'UI
 enum Page { PG_NONE, PG_BRIGHT, PG_LAUNCH, PG_SETTINGS, PG_RES, PG_ITEMS, PG_GROUPS, PG_ABOUT };
 static Page g_page = PG_NONE;
 static bool g_barShown = true;
@@ -1057,7 +1061,7 @@ static void HideBar() {
     SetWindowPos(g_dot, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
-// ---------------------------------------------------------------- recall dot
+// ---------------------------------------------------------------- le petit trait rouge quand la barre est cachée
 static void UpdateDot() {
     RECT r = PadArea(); int H = r.bottom - r.top;
     int w = S(14), h = S(84);
@@ -1071,7 +1075,7 @@ static void UpdateDot() {
         Bitmap b(w, h, w * 4, PixelFormat32bppPARGB, (BYTE*)bits);
         Graphics g(&b);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
-        g.Clear(Color(1, 0, 0, 0));                                     // almost invisible but still clickable
+        g.Clear(Color(1, 0, 0, 0));                                     // alpha 1 = invisible mais cliquable (à 0 les clics passent à travers)
         float pw = SF(4.5f), ph = h - SF(24);
         RectF pill(g_cfg.side ? w - pw - SF(3) : SF(3), (h - ph) / 2, pw, ph);
         FillRound(g, Color(150, 224, 20, 74), pill, pw / 2);
@@ -1082,7 +1086,7 @@ static void UpdateDot() {
     SelectObject(mdc, old); DeleteObject(bm); DeleteDC(mdc); ReleaseDC(NULL, sdc);
 }
 
-// ---------------------------------------------------------------- bar
+// ---------------------------------------------------------------- la barre
 static int MaxBarItems() {
     RECT r = PadArea(); float H = (r.bottom - r.top) / g_s;
     return std::max(1, (int)((H - 2 * CELL - 34) / CELL));
@@ -1154,7 +1158,7 @@ static void RunItem(int id) {
     Redraw();
 }
 
-// ---------------------------------------------------------------- panel building blocks
+// ---------------------------------------------------------------- briques du panneau (row, toggle, segmented...)
 struct Ctx { Graphics& g; float y, W, pad, top, bottom; Theme t; };
 static void AddHit(Ctx& c, RectF r, std::function<void()> fn, int kind = 0, std::function<void()> alt = nullptr) {
     if (r.Y + r.Height < c.top || r.Y > c.bottom) return;
@@ -1217,7 +1221,7 @@ static void Note(Ctx& c, const std::wstring& s, float h = 40) {
     c.y += SF(h);
 }
 
-// ---------------------------------------------------------------- pages
+// ---------------------------------------------------------------- les pages du panneau
 static std::wstring ModeText(const Mode& m) { return Fmt(L"%u Ã— %u Â· %u Hz", m.w, m.h, m.hz); }
 static void ToggleAsus();
 static void RunSetup(const wchar_t* args);
@@ -1225,7 +1229,7 @@ static void QuitApp();
 
 static void PageBrightness(Ctx& c) {
     c.y += SF(4);
-    g_sliderMin = g_hw ? 5 : 50;                 // Windows refuses gamma ramps darker than ~50 %
+    g_sliderMin = g_hw ? 5 : 50;                 // en mode gamma on descend pas sous ~50%, cf SetGamma
     if (g_cfg.brightness < g_sliderMin) g_cfg.brightness = g_sliderMin;
     Txt(c.g, std::to_wstring(g_cfg.brightness) + L" %", RectF(c.pad, c.y, c.W - 2 * c.pad, SF(54)), SF(40), c.t.text, FontStyleBold, StringAlignmentCenter);
     c.y += SF(64);
@@ -1462,7 +1466,7 @@ static void DrawPanel(Graphics& g, float W, float H) {
     }
     g_contentH = c.y + g_scroll - hh; g_viewH = H - hh;
     g.ResetClip();
-    // header (drawn last so content scrolls under it)
+    // le header est dessiné en dernier pour que le contenu passe dessous quand on scroll
     SolidBrush hb(t.bg); g.FillRectangle(&hb, 0.f, 0.f, W, hh);
     Ctx hc{ g, 0, W, SF(20), 0, hh, t };
     float tx = SF(20);
@@ -1477,7 +1481,7 @@ static void DrawPanel(Graphics& g, float W, float H) {
     Txt(g, G(0xE711), cr, SF(13), t.sub, FontStyleRegular, StringAlignmentCenter, true);
     AddHit(hc, cr, ClosePanel);
     SolidBrush lb(t.line); g.FillRectangle(&lb, 0.f, hh - 1, W, 1.f);
-    // scroll indicator
+    // petite barre de scroll
     if (g_contentH > g_viewH + 1) {
         float th = std::max(SF(30), g_viewH * g_viewH / g_contentH);
         float ty = hh + (g_viewH - th) * (g_scroll / std::max(1.f, g_contentH - g_viewH));
@@ -1493,8 +1497,8 @@ static void SliderSet(int x) {
     Redraw();
 }
 
-// ---------------------------------------------------------------- actions needing elevation
-// args = --install (helper only) or --setup (helper + turn off ASUS ScreenXpert)
+// ---------------------------------------------------------------- les actions qui ont besoin de l'admin
+// args = --install (juste le helper) ou --setup (helper + couper ScreenXpert)
 static void RunSetup(const wchar_t* args) {
     g_modal = true;
     DWORD r = RunElevated(args, g_bar);
@@ -1503,7 +1507,7 @@ static void RunSetup(const wchar_t* args) {
     if (r != 0) { MessageBoxW(g_bar, T(L"Setup cancelled or failed.", L"Installation annulÃ©e ou impossible."), APP_NAME, MB_ICONWARNING | MB_TOPMOST); return; }
     g_asusEnabled = AsusServicesEnabled();
     std::wstring inst = InstalledExe();
-    if (!SamePath(inst, ExePath())) {           // continue from the installed copy (it rewrites the Startup shortcut)
+    if (!SamePath(inst, ExePath())) {           // on repart sur la copie installée (elle refait le raccourci Startup)
         ShellExecuteW(NULL, L"open", inst.c_str(), L"--relaunch", NULL, SW_SHOWNORMAL);
         QuitApp(); return;
     }
@@ -1576,7 +1580,7 @@ static LRESULT CALLBACK BarProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (saver != lastSaver) { lastSaver = saver; ApplyBrightness(); }
             bool mm = MicMuted(); if (mm != g_micMuted) { g_micMuted = mm; Redraw(); }
             if (!g_hw && GetTickCount64() - g_hwRetry > 10000) { ProbeHelper(); if (g_hw) ApplyBrightness(); }
-            else if (!g_hw && g_gammaDimmed) SetGamma(EffectiveBrightness() / 100.f);   // gamma can be reset by Windows
+            else if (!g_hw && g_gammaDimmed) SetGamma(EffectiveBrightness() / 100.f);   // windows reset la gamma des fois (UAC, veille...), donc on la remet
             break;
         }
         case T_APPLY: KillTimer(h, T_APPLY); ApplyBrightness(); break;
@@ -1604,7 +1608,7 @@ static LRESULT CALLBACK BarProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_POWERBROADCAST:
         if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) { FindMonitors(); LayoutWindows(); SetTimer(h, T_APPLY, 1500, NULL); }
         return TRUE;
-    case WM_CLOSE:                            // only "Quit" closes the app (it calls DestroyWindow directly)
+    case WM_CLOSE:                            // seul "Quitter" ferme l'app (il fait DestroyWindow direct). avant ça se fermait sans prévenir
         Log(L"close request ignored (use Settings > About > Quit)");
         return 0;
     case WM_QUERYENDSESSION: return TRUE;
@@ -1653,7 +1657,7 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_pressHit = -1; Redraw();
         return 0;
     }
-    case WM_RBUTTONUP: {                      // also produced by a long press on touch screens
+    case WM_RBUTTONUP: {                      // un appui long au doigt envoie aussi un clic droit, pratique
         Activity();
         float x = (float)GET_X_LPARAM(l), y = (float)GET_Y_LPARAM(l);
         for (int i = (int)g_hits.size() - 1; i >= 0; i--) if (g_hits[i].r.Contains(x, y)) {
@@ -1676,9 +1680,9 @@ static LRESULT CALLBACK DotProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
-// ============================================================================ crash safety
-// If something goes really wrong, write it in log.txt, put the ScreenPad back to full brightness
-// (gamma mode) and start again instead of silently disappearing. Max 3 restarts in 2 minutes.
+// ============================================================================ si ça crash
+// on log dans log.txt, on remet le ScreenPad à 100% (mode gamma) et on relance l'app.
+// max 3 relances en 2 min, sinon ça boucle à l'infini si le bug arrive direct au démarrage
 static LONG WINAPI CrashHandler(EXCEPTION_POINTERS* ep) {
     static volatile LONG once = 0;
     if (InterlockedExchange(&once, 1)) return EXCEPTION_EXECUTE_HANDLER;
@@ -1705,7 +1709,7 @@ static void TerminateHandler() {
     RaiseException(0xE0000001, EXCEPTION_NONCONTINUABLE, 0, NULL);
 }
 
-// ============================================================================ entry
+// ============================================================================ main
 static HWND MakeWindow(const wchar_t* cls, WNDPROC proc, DWORD ex) {
     WNDCLASSEXW wc = { sizeof(wc) };
     wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = cls;
@@ -1737,7 +1741,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd, int) {
     HANDLE mutex = CreateMutexW(NULL, FALSE, L"Local\\ScreenPadControllerNative");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (args.find(L"--relaunch") != std::wstring::npos) {
-            for (int i = 0; i < 50 && FindWindowW(L"SPC_Bar", NULL); i++) Sleep(100);   // previous instance is closing
+            for (int i = 0; i < 50 && FindWindowW(L"SPC_Bar", NULL); i++) Sleep(100);   // l'ancienne instance est en train de se fermer, on l'attend
         } else {
             HWND other = FindWindowW(L"SPC_Bar", NULL);
             if (other) PostMessageW(other, WM_APP_SHOW, 0, 0);
@@ -1762,7 +1766,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd, int) {
     g_bar = MakeWindow(L"SPC_Bar", BarProc, 0);
     g_panel = MakeWindow(L"SPC_Panel", PanelProc, 0);
     g_dot = MakeWindow(L"SPC_Dot", DotProc, WS_EX_LAYERED);
-    DWORD corner = 2;  // DWMWCP_ROUND
+    DWORD corner = 2;  // DWMWCP_ROUND (coins arrondis win11)
     DwmSetWindowAttribute(g_panel, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
 
     RegisterHotKey(g_bar, HK_BAR, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S');
@@ -1774,7 +1778,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd, int) {
     SetTimer(g_bar, T_TICK, 250, NULL);
     SetTimer(g_bar, T_SLOW, 2000, NULL);
 
-    // first launch: offer the helper + ScreenXpert takeover once
+    // premier lancement : on propose une seule fois d'installer le helper + couper ScreenXpert
     if (!IniInt(L"App", L"SetupAsked", 0)) {
         IniSetInt(L"App", L"SetupAsked", 1);
         if (!g_hw || g_asusEnabled) PostMessageW(g_bar, WM_APP_SETUP, 0, 0);

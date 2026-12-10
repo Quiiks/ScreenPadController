@@ -219,16 +219,20 @@ static void RegSetDw(HKEY root, const wchar_t* key, const wchar_t* name, DWORD v
 // état que le service a lui-même demandé (-1 = inconnu, on ne sait pas encore)
 static int g_expectPower = -1;
 
-// si le ScreenPad change d'état sans que le service l'ait demandé, c'est l'utilisateur
-// (G-Helper, raccourci ASUS...) : on le retient dans UserOff pour ne pas le rallumer au réveil
+// "éteint" pour l'utilisateur = alimentation coupée OU rétroéclairage à 0 (le choix 0 % du raccourci)
+static int g_expectOff = -1;   // -1 = inconnu, sinon 1 si le service a demandé "éteint"
+
+// si le ScreenPad passe éteint / allumé sans que le service l'ait demandé, c'est l'utilisateur
+// (raccourci clavier, G-Helper...) : on le retient dans UserOff pour ne pas le rallumer au réveil
 static void SvcWatchPower(AtkWmi& wmi) {
-    DWORD s = 0;
+    DWORD s = 0, light = 0;
     if (!wmi.Get(DEV_PAD_POWER, &s)) return;
-    int on = (s & 1) ? 1 : 0;
-    if (g_expectPower == -1) { g_expectPower = on; return; }
-    if (on != g_expectPower) {
-        RegSetDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"UserOff", on ? 0 : 1);
-        g_expectPower = on;
+    if (!wmi.Get(DEV_PAD_LIGHT, &light)) return;
+    int off = ((s & 1) == 0 || (light & 0xFF) == 0) ? 1 : 0;
+    if (g_expectOff == -1) { g_expectOff = off; return; }
+    if (off != g_expectOff) {
+        RegSetDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"UserOff", off ? 1 : 0);
+        g_expectOff = off;
     }
 }
 
@@ -236,6 +240,7 @@ static void SvcWatchPower(AtkWmi& wmi) {
 static void SvcPowerOnAndRestore(AtkWmi& wmi) {
     if (RegGetDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"UserOff", 0) == 1) return;
     g_expectPower = 1;
+    g_expectOff = 0;
     wmi.Set(DEV_PAD_POWER, 1);
     DWORD b = RegGetDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Backlight", 0xFFFFFFFF);
     if (b != 0xFFFFFFFF) wmi.Set(DEV_PAD_LIGHT, std::min<DWORD>(b, 255));
@@ -246,6 +251,7 @@ static std::string SvcHandle(AtkWmi& wmi, const char* cmd) {
     if (cmd[0] == '?') return wmi.Ready() ? "OK" : "NOWMI";
     if (cmd[0] == 'B' && sscanf_s(cmd + 1, "%d", &v) == 1) {
         v = std::max(0, std::min(255, v));
+        g_expectOff = (v == 0) ? 1 : 0;
         if (!wmi.Set(DEV_PAD_LIGHT, (DWORD)v)) return "ERR";
         RegSetDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Backlight", (DWORD)v);
         return "OK";
@@ -254,6 +260,7 @@ static std::string SvcHandle(AtkWmi& wmi, const char* cmd) {
         // P 0 = l'utilisateur éteint le ScreenPad : on le retient, le service ne le rallume plus tout seul
         RegSetDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"UserOff", v ? 0 : 1);
         g_expectPower = v ? 1 : 0;
+        g_expectOff = v ? 0 : 1;
         return wmi.Set(DEV_PAD_POWER, v ? 1 : 0) ? "OK" : "ERR";
     }
     if (cmd[0] == 'G') {
@@ -677,6 +684,8 @@ static void ProbeHelper() {
     if (g_hw != was) Log(L"helper service %s", g_hw ? L"connected" : L"not available (gamma mode)");
 }
 static void ApplyBrightness() {
+    // l'utilisateur a éteint le ScreenPad (raccourci / G-Helper / interrupteur) : on ne réécrit pas la luminosité par-dessus
+    if (RegGetDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"UserOff", 0) == 1) return;
     int p = EffectiveBrightness();
     if (g_hw) {
         char cmd[16]; sprintf_s(cmd, "B %d", (int)lround(p * 255.0 / 100.0));
@@ -1272,7 +1281,7 @@ static void PageBrightness(Ctx& c) {
     AddHit(c, RectF(track.X - SF(14), c.y - SF(4), track.Width + SF(28), SF(48)), nullptr, 1);
     c.y += SF(56);
     Segmented(c, L"", { L"25 %", L"50 %", L"75 %", L"100 %" }, -1, [](int i) {
-        g_cfg.brightness = (i + 1) * 25; ApplyBrightness(); SaveConfig(); Redraw(); });
+        g_cfg.brightness = (i + 1) * 25; PipeCmd("P 1"); ApplyBrightness(); SaveConfig(); Redraw(); });
     Row(c, L"ScreenPad Plus battery saver", T(L"Lower the brightness in battery saver mode", L"Baisse la luminosité en mode économiseur"),
         g_cfg.batterySaver ? V_ON : V_OFF, L"",
         [] { g_cfg.batterySaver = !g_cfg.batterySaver; SaveConfig(); ApplyBrightness(); Redraw(); });
@@ -1663,7 +1672,7 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l);
         g_down = { x, y }; g_dragScroll = false; g_scrollStart = g_scroll; g_pressHit = -1;
         for (int i = (int)g_hits.size() - 1; i >= 0; i--) if (g_hits[i].r.Contains((float)x, (float)y)) {
-            if (g_hits[i].kind == 1) { g_sliding = true; SliderSet(x); } else g_pressHit = i;
+            if (g_hits[i].kind == 1) { g_sliding = true; PipeCmd("P 1"); SliderSet(x); } else g_pressHit = i;   // toucher le curseur = rallumer
             break;
         }
         SetCapture(h);

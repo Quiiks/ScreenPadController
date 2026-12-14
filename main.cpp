@@ -48,7 +48,7 @@ using namespace Gdiplus;
 
 // ============================================================================ constantes
 static const wchar_t* APP_NAME = L"ScreenPad Controller";
-static const wchar_t* APP_VER = L"1.0.2";
+static const wchar_t* APP_VER = L"1.0.3";
 static const wchar_t* SVC_NAME = L"ScreenPadHelper";
 static const wchar_t* SVC_DISPLAY = L"ScreenPad Controller Helper";
 static const wchar_t* PIPE_NAME = L"\\\\.\\pipe\\ScreenPadHelper";
@@ -65,7 +65,7 @@ static const wchar_t* ASUS_PROCESSES[] = { L"AsusAgni.exe", L"AsusAgniService.ex
 #define WM_APP_UNLOCKKB (WM_APP + 2)
 #define WM_APP_SETUP (WM_APP + 3)
 
-enum { T_TICK = 1, T_SLOW, T_APPLY, T_LAUNCH, T_CLIP };
+enum { T_TICK = 1, T_SLOW, T_APPLY, T_LAUNCH, T_CLIP, T_DRAG };
 enum { HK_BAR = 1, HK_MOUSE };
 
 // ============================================================================ langue (EN / FR)
@@ -578,7 +578,7 @@ static void ApplyAutostart() {
 }
 
 // ============================================================================ items du Control Center
-enum ItemId { I_BRIGHT, I_MOVE, I_SWAP, I_DESKTOP, I_MIC, I_KBD, I_MOUSE, I_SNIP, I_CLIP, I_PRTSC, I_G1, I_G2, I_G3, I_G4, I_COUNT };
+enum ItemId { I_BRIGHT, I_MOVE, I_SWAP, I_DESKTOP, I_MIC, I_KBD, I_MOUSE, I_SNIP, I_CLIP, I_PRTSC, I_G1, I_G2, I_G3, I_G4, I_ORG, I_COUNT };
 struct ItemDef { const wchar_t* key; const wchar_t* nameEn; const wchar_t* nameFr; const wchar_t* descEn; const wchar_t* descFr; wchar_t glyph; };
 static const ItemDef ITEMS[I_COUNT] = {
     { L"bright",  L"Brightness",        L"Luminosité",       L"ScreenPad brightness",                     L"Régler la luminosité du ScreenPad",              0xE706 },
@@ -595,6 +595,7 @@ static const ItemDef ITEMS[I_COUNT] = {
     { L"g2",      L"Task Group 2",      L"Task Group 2",     L"Restore window group 2",                   L"Restaurer le groupe de fenêtres 2",              0xE7C4 },
     { L"g3",      L"Task Group 3",      L"Task Group 3",     L"Restore window group 3",                   L"Restaurer le groupe de fenêtres 3",              0xE7C4 },
     { L"g4",      L"Task Group 4",      L"Task Group 4",     L"Restore window group 4",                   L"Restaurer le groupe de fenêtres 4",              0xE7C4 },
+    { L"org",     L"Organizer",         L"Organizer",        L"Snap the active window on the ScreenPad",  L"Caler la fenêtre active sur le ScreenPad",       0xE8F1 },
 };
 static const wchar_t* ItemName(int i) { return T(ITEMS[i].nameEn, ITEMS[i].nameFr); }
 static const wchar_t* ItemDesc(int i) { return T(ITEMS[i].descEn, ITEMS[i].descFr); }
@@ -1045,7 +1046,7 @@ template <class F> static void PaintBuffered(HWND h, F draw) {
 }
 
 // ============================================================================ état de l'UI
-enum Page { PG_NONE, PG_BRIGHT, PG_LAUNCH, PG_SETTINGS, PG_RES, PG_ITEMS, PG_GROUPS, PG_ABOUT };
+enum Page { PG_NONE, PG_BRIGHT, PG_LAUNCH, PG_SETTINGS, PG_RES, PG_ITEMS, PG_GROUPS, PG_ABOUT, PG_ORG };
 static Page g_page = PG_NONE;
 static bool g_barShown = true;
 static bool g_micMuted = false;
@@ -1186,6 +1187,7 @@ static void RunItem(int id) {
     case I_SNIP: ShellExecuteW(NULL, L"open", L"ms-screenclip:", NULL, NULL, SW_SHOWNORMAL); break;
     case I_CLIP: SendKeys({ VK_LWIN, 'V' }); break;
     case I_PRTSC: SendKeys({ VK_SNAPSHOT }); break;
+    case I_ORG: TogglePage(PG_ORG); break;
     default:
         if (id >= I_G1 && id <= I_G4) { int g = id - I_G1 + 1; if (GroupCount(g)) GroupRestore(g); else OpenPage(PG_GROUPS); }
     }
@@ -1478,6 +1480,141 @@ static void PageAbout(Ctx& c) {
     c.y += SF(56);
 }
 
+// ---------------------------------------------------------------- organizer : caler la fenêtre active sur une "tranche" du ScreenPad
+// x / w = fractions de la largeur de l'écran ScreenPad (0..1)
+struct Layout { const wchar_t* en; const wchar_t* fr; float x, w; };
+static const Layout LAYOUTS[] = {
+    { L"Left 1/3",  L"Gauche 1/3",  0.f,        1.f / 3 },
+    { L"Left 1/2",  L"Gauche 1/2",  0.f,        0.5f },
+    { L"Left 2/3",  L"Gauche 2/3",  0.f,        2.f / 3 },
+    { L"Right 1/3", L"Droite 1/3",  2.f / 3,    1.f / 3 },
+    { L"Right 1/2", L"Droite 1/2",  0.5f,       0.5f },
+    { L"Right 2/3", L"Droite 2/3",  1.f / 3,    2.f / 3 },
+    { L"Full",      L"Plein",       0.f,        1.f },
+};
+
+// caler la fenêtre active sur le ScreenPad : si elle est sur l'écran principal, on la ramène d'abord
+static void SnapForeground(float x, float w) {
+    HWND h = GetForegroundWindow();
+    if (!h || !IsAppWindow(h) || !g_havePad) return;
+    if (!OnPad(h)) MoveToMon(h, g_main, g_pad);
+    if (IsZoomed(h) || IsIconic(h)) ShowWindow(h, SW_RESTORE);
+    RECT t = g_pad.work;
+    int W = t.right - t.left, H = t.bottom - t.top;
+    SetWindowPos(h, NULL, t.left + (int)lroundf(x * W), t.top, (int)lroundf(w * W), H, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// ---------------------------------------------------------------- action menu : cadre qui apparait quand tu glisses une fenêtre
+// zones en fractions de la zone de travail du ScreenPad. x/y/w/h = la case dessinée, snapX/snapW = où la fenêtre se cale
+struct Zone { float x, y, w, h, snapX, snapW; const wchar_t* en; const wchar_t* fr; };
+static const Zone ZONES[] = {
+    { 0.f,        0.f, 1.f / 3, 0.6f, 0.f,        1.f / 3, L"Left 1/3",  L"Gauche 1/3" },
+    { 1.f / 3,    0.f, 1.f / 3, 0.6f, 1.f / 3,    1.f / 3, L"Center 1/3", L"Milieu 1/3" },
+    { 2.f / 3,    0.f, 1.f / 3, 0.6f, 2.f / 3,    1.f / 3, L"Right 1/3", L"Droite 1/3" },
+    { 0.f,        0.6f, 1.f / 3, 0.4f, 0.f,       0.5f,    L"Left 1/2",  L"Gauche 1/2" },
+    { 1.f / 3,    0.6f, 1.f / 3, 0.4f, 0.f,       1.f,     L"Full",      L"Plein" },
+    { 2.f / 3,    0.6f, 1.f / 3, 0.4f, 0.5f,      0.5f,    L"Right 1/2", L"Droite 1/2" },
+};
+static HWND g_zone = NULL;
+static int g_zoneHover = -1;
+static bool g_zoneShown = false;
+static struct { bool down = false, active = false; HWND win = NULL; RECT start = {}; } g_drag;
+
+static void DrawZones(Graphics& g, float W, float H, int hover) {
+    g.Clear(Color(0, 0, 0, 0));
+    for (int i = 0; i < (int)_countof(ZONES); i++) {
+        const Zone& z = ZONES[i];
+        RectF r(z.x * W + 6, z.y * H + 6, z.w * W - 12, z.h * H - 12);
+        FillRound(g, i == hover ? Color(235, 224, 20, 74) : Color(170, 30, 30, 36), r, 16);
+        Txt(g, T(z.en, z.fr), r, 22, WHITE, FontStyleBold, StringAlignmentCenter);
+    }
+}
+static void ShowZones(bool on) {
+    if (!g_zone) return;
+    if (!on) { ShowWindow(g_zone, SW_HIDE); g_zoneShown = false; g_zoneHover = -1; return; }
+    RECT t = g_pad.work;
+    int W = t.right - t.left, H = t.bottom - t.top;
+    HDC sdc = GetDC(NULL), mdc = CreateCompatibleDC(sdc);
+    BITMAPINFO bi = {}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), W, -H, 1, 32, BI_RGB };
+    void* bits = nullptr;
+    HBITMAP bm = CreateDIBSection(mdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    HGDIOBJ old = SelectObject(mdc, bm);
+    { Bitmap b(W, H, W * 4, PixelFormat32bppPARGB, (BYTE*)bits); Graphics g(&b); g.SetSmoothingMode(SmoothingModeAntiAlias); DrawZones(g, (float)W, (float)H, g_zoneHover); }
+    POINT pt = { t.left, t.top }, src = { 0, 0 }; SIZE sz = { W, H };
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 200, AC_SRC_ALPHA };
+    SetWindowPos(g_zone, HWND_TOPMOST, t.left, t.top, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    UpdateLayeredWindow(g_zone, sdc, &pt, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
+    SelectObject(mdc, old); DeleteObject(bm); DeleteDC(mdc); ReleaseDC(NULL, sdc);
+    g_zoneShown = true;
+}
+static int ZoneAt(POINT p) {
+    RECT t = g_pad.work;
+    if (!PtInRect(&t, p)) return -1;
+    float fx = (p.x - t.left) / float(t.right - t.left), fy = (p.y - t.top) / float(t.bottom - t.top);
+    for (int i = 0; i < (int)_countof(ZONES); i++) {
+        const Zone& z = ZONES[i];
+        if (fx >= z.x && fx < z.x + z.w && fy >= z.y && fy < z.y + z.h) return i;
+    }
+    return -1;
+}
+// appelé toutes les 40 ms : détecte un glisser de fenêtre (bouton gauche + fenêtre qui bouge)
+static void DragTick() {
+    if (!g_havePad) return;
+    bool lb = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    POINT p; GetCursorPos(&p);
+    if (lb && !g_drag.down) {
+        HWND h = GetAncestor(WindowFromPoint(p), GA_ROOT);
+        if (h && IsAppWindow(h)) { g_drag.down = true; g_drag.win = h; GetWindowRect(h, &g_drag.start); }
+        return;
+    }
+    if (!lb) {
+        if (g_drag.down && g_drag.active) {
+            int z = g_zoneHover;
+            ShowZones(false);
+            if (z >= 0 && IsWindow(g_drag.win)) {
+                const Zone& zo = ZONES[z];
+                if (IsZoomed(g_drag.win) || IsIconic(g_drag.win)) ShowWindow(g_drag.win, SW_RESTORE);
+                RECT t = g_pad.work;
+                int W = t.right - t.left, H = t.bottom - t.top;
+                SetWindowPos(g_drag.win, NULL, t.left + (int)lroundf(zo.snapX * W), t.top, (int)lroundf(zo.snapW * W), H, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        g_drag = {};
+        return;
+    }
+    // bouton tenu : la fenêtre a-t-elle bougé ? (sinon c'est juste un clic)
+    if (g_drag.down && !g_drag.active && IsWindow(g_drag.win)) {
+        RECT now; GetWindowRect(g_drag.win, &now);
+        if (abs(now.left - g_drag.start.left) > 6 || abs(now.top - g_drag.start.top) > 6) { g_drag.active = true; ShowZones(true); }
+    }
+    if (g_drag.active) {
+        int z = ZoneAt(p);
+        if (z != g_zoneHover) { g_zoneHover = z; ShowZones(true); }
+    }
+}
+static LRESULT CALLBACK ZoneProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void PageOrganizer(Ctx& c) {
+    Note(c, T(L"Tap a layout to snap the active window on the ScreenPad.",
+              L"Touche une disposition pour caler la fenêtre active sur le ScreenPad."), 40);
+    Section(c, T(L"LAYOUTS", L"DISPOSITIONS"));
+    float cw = c.W - 2 * c.pad;
+    for (const Layout& L : LAYOUTS) {
+        RectF card(c.pad, c.y, cw, SF(64));
+        FillRound(c.g, c.t.card, card, SF(10));
+        Txt(c.g, T(L.en, L.fr), RectF(c.pad + SF(12), c.y + SF(6), cw - SF(24), SF(20)), SF(13), c.t.text);
+        RectF prev(c.pad + SF(12), c.y + SF(30), cw - SF(24), SF(24));
+        FillRound(c.g, c.t.line, prev, SF(4));
+        FillRound(c.g, ACC, RectF(prev.X + prev.Width * L.x, prev.Y, prev.Width * L.w, prev.Height), SF(4));
+        float x = L.x, w = L.w;
+        AddHit(c, card, [x, w] { SnapForeground(x, w); Redraw(); });
+        c.y += SF(64) + SF(8);
+    }
+}
+
 static void DrawPanel(Graphics& g, float W, float H) {
     Theme t = TH(); g.Clear(t.bg); g_hits.clear();
     float hh = SF(60);
@@ -1490,6 +1627,7 @@ static void DrawPanel(Graphics& g, float W, float H) {
     case PG_ITEMS: title = L"Control Center"; back = PG_SETTINGS; break;
     case PG_GROUPS: title = L"Task Groups"; back = PG_SETTINGS; break;
     case PG_ABOUT: title = T(L"About", L"À propos"); back = PG_SETTINGS; break;
+    case PG_ORG: title = L"Organizer"; break;
     default: return;
     }
     Ctx c{ g, hh - g_scroll, W, SF(20), hh, H, t };
@@ -1502,6 +1640,7 @@ static void DrawPanel(Graphics& g, float W, float H) {
     case PG_ITEMS: PageItems(c); break;
     case PG_GROUPS: PageGroups(c); break;
     case PG_ABOUT: PageAbout(c); break;
+    case PG_ORG: PageOrganizer(c); break;
     default: break;
     }
     g_contentH = c.y + g_scroll - hh; g_viewH = H - hh;
@@ -1625,6 +1764,7 @@ static LRESULT CALLBACK BarProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         case T_APPLY: KillTimer(h, T_APPLY); ApplyBrightness(); break;
         case T_CLIP: ClipCursor(&g_main.rc); break;
+        case T_DRAG: DragTick(); break;
         case T_LAUNCH: {
             HWND fg = GetForegroundWindow();
             if (fg && fg != g_launchBefore && IsAppWindow(fg)) { KillTimer(h, T_LAUNCH); PlaceOnPad(fg, g_cfg.launchSize); }
@@ -1806,6 +1946,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd, int) {
     g_bar = MakeWindow(L"SPC_Bar", BarProc, 0);
     g_panel = MakeWindow(L"SPC_Panel", PanelProc, 0);
     g_dot = MakeWindow(L"SPC_Dot", DotProc, WS_EX_LAYERED);
+    g_zone = MakeWindow(L"SPC_Zone", ZoneProc, WS_EX_LAYERED);
+    SetTimer(g_bar, T_DRAG, 40, NULL);       // détecte le glisser de fenêtre pour l'action menu
     DWORD corner = 2;  // DWMWCP_ROUND (coins arrondis win11)
     DwmSetWindowAttribute(g_panel, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
 

@@ -248,7 +248,8 @@ Yes, it's all in one big `main.cpp`. I'll split it someday 🙃
 
 ## 🛣️ Roadmap / ideas
 
-- [ ] Organizer: snap the active window to ScreenPad layouts (⅓, ½, ⅔...)
+- [x] Organizer: snap the active window to ScreenPad layouts (⅓, ½, ⅔...)
+- [x] Action menu: drag a window and drop it on a zone of the ScreenPad
 - [ ] ViewMax: stretch a window over both screens
 - [ ] Bar at the bottom of the ScreenPad
 - [ ] Support the ScreenPad 2.0 (the touchpad one)
